@@ -20,6 +20,7 @@ import {
   loadConfig,
   type ProviderConfig,
   patchConfig,
+  prepareSandbox,
   type SkillInfo,
   scanSkills,
   writeConfig,
@@ -74,7 +75,7 @@ export type {
   TelegramChannelConfig,
   WecomChannelConfig,
 } from './workspace.js';
-export { patchConfig } from './workspace.js';
+export { patchConfig, prepareSandbox } from './workspace.js';
 
 // ── Helpers ───────────────────────────────────────────
 
@@ -252,6 +253,15 @@ export function createAssistant(opts: CreateAssistantOpts): Assistant {
     const sessionId = await loadSession(dir, sessionKey, engineType);
     const skillPaths = skills.map((s) => s.path);
 
+    // Resolve sandbox: when configured, the agent runs in an isolated directory
+    // separate from the GolemBot config dir. Sessions and history stay in dir.
+    const invokeDir = config.sandbox
+      ? resolve(dir, config.sandbox)
+      : dir;
+    if (config.sandbox) {
+      await prepareSandbox(dir, invokeDir, config.permissions);
+    }
+
     // Compress large images so they fit within engine tool limits (e.g. Claude
     // Code's Read tool has a ~15000 token cap).  Small images pass through unchanged.
     const compressedImages = images && images.length > 0 ? await compressImages(images) : undefined;
@@ -337,7 +347,7 @@ export function createAssistant(opts: CreateAssistantOpts): Assistant {
 
     try {
       for await (const event of engine.invoke(finalMessage, {
-        workspace: dir,
+        workspace: invokeDir,
         skillPaths,
         sessionId,
         model,

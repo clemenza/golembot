@@ -1,8 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { type GolemConfig, loadConfig, patchConfigFull, resolveEnvPlaceholders, writeConfig } from '../workspace.js';
+import { type GolemConfig, loadConfig, patchConfigFull, prepareSandbox, resolveEnvPlaceholders, writeConfig } from '../workspace.js';
 
 describe('resolveEnvPlaceholders', () => {
   const ORIGINAL_ENV = process.env;
@@ -248,5 +248,94 @@ describe('patchConfigFull', () => {
     const loaded = await loadConfig(tmpDir);
     expect(loaded.model).toBe('gpt-4o');
     expect(loaded.timeout).toBe(120);
+  });
+});
+
+// ── loadConfig sandbox field ─────────────────────────────
+
+describe('loadConfig sandbox field', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'golem-sandbox-cfg-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('parses sandbox path from golem.yaml', async () => {
+    await writeFile(join(dir, 'golem.yaml'), 'name: test\nengine: cursor\nsandbox: ./my-project\n');
+    const config = await loadConfig(dir);
+    expect(config.sandbox).toBe('./my-project');
+  });
+
+  it('sandbox is undefined when not set', async () => {
+    await writeFile(join(dir, 'golem.yaml'), 'name: test\nengine: cursor\n');
+    const config = await loadConfig(dir);
+    expect(config.sandbox).toBeUndefined();
+  });
+});
+
+// ── prepareSandbox ───────────────────────────────────────
+
+describe('prepareSandbox', () => {
+  let configDir: string;
+
+  beforeEach(async () => {
+    configDir = await mkdtemp(join(tmpdir(), 'golem-sandbox-prep-'));
+    // Write a minimal AGENTS.md so symlink target exists
+    await writeFile(join(configDir, 'AGENTS.md'), '# Agent Context\n');
+  });
+
+  afterEach(async () => {
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  it('creates sandbox directory if it does not exist', async () => {
+    const sandboxDir = join(configDir, 'new-sandbox');
+    await prepareSandbox(configDir, sandboxDir);
+    const s = await lstat(sandboxDir);
+    expect(s.isDirectory()).toBe(true);
+  });
+
+  it('symlinks AGENTS.md from config dir into sandbox', async () => {
+    const sandboxDir = join(configDir, 'sandbox-agents');
+    await prepareSandbox(configDir, sandboxDir);
+    const s = await lstat(join(sandboxDir, 'AGENTS.md'));
+    expect(s.isSymbolicLink()).toBe(true);
+    const target = await readlink(join(sandboxDir, 'AGENTS.md'));
+    expect(target).toBe(resolve(configDir, 'AGENTS.md'));
+  });
+
+  it('does not throw if sandbox already exists', async () => {
+    const sandboxDir = join(configDir, 'existing-sandbox');
+    await prepareSandbox(configDir, sandboxDir); // first call creates it
+    await expect(prepareSandbox(configDir, sandboxDir)).resolves.not.toThrow();
+  });
+
+  it('does not recreate AGENTS.md symlink if already present', async () => {
+    const sandboxDir = join(configDir, 'stable-sandbox');
+    await prepareSandbox(configDir, sandboxDir);
+    const s1 = await lstat(join(sandboxDir, 'AGENTS.md'));
+    await prepareSandbox(configDir, sandboxDir); // second call should be idempotent
+    const s2 = await lstat(join(sandboxDir, 'AGENTS.md'));
+    expect(s1.ino).toBe(s2.ino); // same inode → not recreated
+  });
+
+  it('generates .cursor/cli.json in sandbox when permissions are provided', async () => {
+    const sandboxDir = join(configDir, 'cursor-sandbox');
+    await prepareSandbox(configDir, sandboxDir, { allowedPaths: ['src/'], deniedCommands: ['rm'] });
+    const cliJson = JSON.parse(
+      await (await import('node:fs/promises')).readFile(join(sandboxDir, '.cursor', 'cli.json'), 'utf-8'),
+    );
+    expect(cliJson.permissions.allowedDirectories).toEqual(['src/']);
+    expect(cliJson.permissions.deniedCommands).toEqual(['rm']);
+  });
+
+  it('does not generate .cursor/cli.json when no permissions are provided', async () => {
+    const sandboxDir = join(configDir, 'no-perms-sandbox');
+    await prepareSandbox(configDir, sandboxDir);
+    await expect(lstat(join(sandboxDir, '.cursor', 'cli.json'))).rejects.toThrow();
   });
 });

@@ -925,4 +925,93 @@ describe('provider fallback circuit breaker', () => {
 
     vi.useRealTimers();
   });
+
+  // ── sandbox ───────────────────────────────────────
+
+  describe('sandbox', () => {
+    it('without sandbox, engine.invoke receives the assistant dir as workspace', async () => {
+      let capturedWorkspace = '';
+      mockedCreateEngine.mockReturnValue({
+        async *invoke(_p: string, opts: InvokeOpts): AsyncIterable<StreamEvent> {
+          capturedWorkspace = opts.workspace;
+          yield { type: 'done', sessionId: 'no-sandbox-sess' } as StreamEvent;
+        },
+      });
+
+      const assistant = createAssistant({ dir });
+      for await (const _ of assistant.chat('hello')) {}
+
+      expect(capturedWorkspace).toBe(dir);
+    });
+
+    it('with sandbox, engine.invoke receives the sandbox dir as workspace', async () => {
+      const sandboxDir = join(dir, 'my-project');
+      await writeFile(
+        join(dir, 'golem.yaml'),
+        `name: test-bot\nengine: cursor\nsandbox: my-project\n`,
+      );
+
+      let capturedWorkspace = '';
+      mockedCreateEngine.mockReturnValue({
+        async *invoke(_p: string, opts: InvokeOpts): AsyncIterable<StreamEvent> {
+          capturedWorkspace = opts.workspace;
+          yield { type: 'done', sessionId: 'sandbox-sess' } as StreamEvent;
+        },
+      });
+
+      const assistant = createAssistant({ dir });
+      for await (const _ of assistant.chat('hello')) {}
+
+      expect(capturedWorkspace).toBe(sandboxDir);
+    });
+
+    it('sandbox dir is created automatically if it does not exist', async () => {
+      await writeFile(
+        join(dir, 'golem.yaml'),
+        `name: test-bot\nengine: cursor\nsandbox: auto-created\n`,
+      );
+
+      const assistant = createAssistant({ dir });
+      for await (const _ of assistant.chat('hello')) {}
+
+      const { stat: fsStat } = await import('node:fs/promises');
+      const s = await fsStat(join(dir, 'auto-created'));
+      expect(s.isDirectory()).toBe(true);
+    });
+
+    it('AGENTS.md is symlinked into sandbox dir', async () => {
+      await writeFile(
+        join(dir, 'golem.yaml'),
+        `name: test-bot\nengine: cursor\nsandbox: sandbox-agents\n`,
+      );
+
+      const assistant = createAssistant({ dir });
+      for await (const _ of assistant.chat('hello')) {}
+
+      const { lstat: fsLstat } = await import('node:fs/promises');
+      const s = await fsLstat(join(dir, 'sandbox-agents', 'AGENTS.md'));
+      expect(s.isSymbolicLink()).toBe(true);
+    });
+
+    it('absolute sandbox path is used as-is', async () => {
+      const absSandbox = join(dir, 'abs-sandbox');
+      await writeFile(
+        join(dir, 'golem.yaml'),
+        `name: test-bot\nengine: cursor\nsandbox: "${absSandbox}"\n`,
+      );
+
+      let capturedWorkspace = '';
+      mockedCreateEngine.mockReturnValue({
+        async *invoke(_p: string, opts: InvokeOpts): AsyncIterable<StreamEvent> {
+          capturedWorkspace = opts.workspace;
+          yield { type: 'done', sessionId: 'abs-sess' } as StreamEvent;
+        },
+      });
+
+      const assistant = createAssistant({ dir });
+      for await (const _ of assistant.chat('hello')) {}
+
+      expect(capturedWorkspace).toBe(absSandbox);
+    });
+  });
 });

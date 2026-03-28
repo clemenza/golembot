@@ -1,5 +1,5 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import type { ScheduledTaskDef, TaskTarget } from './scheduler.js';
 
@@ -199,6 +199,13 @@ export interface GolemConfig {
   mcp?: Record<string, McpServerConfig>;
   /** Human escalation configuration — when the agent cannot handle a request. */
   escalation?: EscalationConfig;
+  /**
+   * Directory where the agent runs its tasks, relative to the assistant directory
+   * (or absolute). Defaults to the assistant directory itself when omitted.
+   * Useful for pointing the bot at a project repo while keeping GolemBot config
+   * files isolated.
+   */
+  sandbox?: string;
 }
 
 export interface SkillInfo {
@@ -328,6 +335,7 @@ export async function loadConfig(dir: string): Promise<GolemConfig> {
       timeout: typeof t.timeout === 'number' ? t.timeout : undefined,
     }));
   }
+  if (typeof doc.sandbox === 'string') config.sandbox = doc.sandbox;
 
   return config;
 }
@@ -600,6 +608,45 @@ export async function refreshSkillInjection(dir: string): Promise<boolean> {
   await generateAgentsMd(dir, skills, config.systemPrompt, config.persona);
   _skillsMtimeCache.set(dir, maxMtime);
   return true;
+}
+
+/**
+ * Prepare a sandbox directory for agent invocation.
+ *
+ * The sandbox is an isolated working directory where the agent runs its tasks,
+ * separate from the GolemBot assistant config directory. This function:
+ *   1. Creates the sandbox directory if it does not exist.
+ *   2. Symlinks AGENTS.md from the config dir so engines can read the context.
+ *   3. If cursor permissions are configured, generates `.cursor/cli.json` in
+ *      the sandbox so the Cursor engine enforces them correctly.
+ *
+ * @param configDir  The GolemBot assistant directory (contains golem.yaml).
+ * @param sandboxDir Absolute path to the sandbox directory.
+ * @param permissions Optional permissions config from golem.yaml.
+ */
+export async function prepareSandbox(
+  configDir: string,
+  sandboxDir: string,
+  permissions?: PermissionsConfig,
+): Promise<void> {
+  await mkdir(sandboxDir, { recursive: true });
+
+  // Symlink AGENTS.md so engines that need it (e.g. Claude Code's CLAUDE.md →
+  // AGENTS.md chain) can resolve it inside the sandbox.
+  const agentsMdSrc = resolve(configDir, 'AGENTS.md');
+  const agentsMdDest = join(sandboxDir, 'AGENTS.md');
+  try {
+    await lstat(agentsMdDest);
+    // Already exists — nothing to do
+  } catch {
+    await symlink(agentsMdSrc, agentsMdDest).catch(() => {});
+  }
+
+  // When cursor permissions are configured, write cli.json into the sandbox
+  // (the cursor engine reads it from the workspace dir).
+  if (permissions) {
+    await generateCursorCliJson(sandboxDir, permissions);
+  }
 }
 
 export async function initWorkspace(dir: string, config: GolemConfig, builtinSkillsDir: string): Promise<void> {
